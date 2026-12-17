@@ -406,12 +406,16 @@ def one_path_pricing(process, sim_times, z_vars, legendre_idxs, legendre_weights
                       pi_type="BlackScholes", barrier=0, fixing_times=None):
     """
     Exact port of DriverParallel.h::onePathPricing.
-    Returns (payoff, one_path_impact, one_path_quadr) as idouble.
+    Returns (payoff, one_path_impact, one_path_quadr, base) as idouble; base = pi(t0, X_t0), the control-variate price
+    at the start (DriverParallel.h: base = pi_func(0, process.getCurrentAsset())).
     """
     eps_fd = 0.01
     half = aadc.idouble(0.5)
     t0 = sim_times[0]
-    pi_vol = process.get_pi_vol()
+    pi_vol = process.get_pi_vol()                       # lognormal (Black-Scholes) volatility of the proxy
+    bachelier_pi = pi_type in ("BachelierAsian",)
+    if bachelier_pi:                                   # C++ jsonReader: Bachelier (beta = 0) sigma_m = declared * S0^beta_process,
+        pi_vol = pi_vol * float(process.S0)            # i.e. the lognormal proxy vol times S0 (absolute volatility)
 
     one_path_impact = aadc.idouble(0.0)
     quadrature = aadc.idouble(0.0)
@@ -419,6 +423,8 @@ def one_path_pricing(process, sim_times, z_vars, legendre_idxs, legendre_weights
 
     # sim_data: asset history for path-dependent payoffs
     asset_history = [process.S]  # S at t0
+    base = pi_call_id(pi_type, process.S, t0, maturity, rate, pi_vol, strike, barrier, fixing_times or [],
+                      fixing_idxs, asset_history, process.S)
 
     for t_i in range(1, len(sim_times)):
         dt = sim_times[t_i] - sim_times[t_i - 1]
@@ -442,7 +448,8 @@ def one_path_pricing(process, sim_times, z_vars, legendre_idxs, legendre_weights
         # FD direction: vol_of_asset * S (process vol)
         vol_dir_process = process.get_vol_of_asset()
         # FD direction: Pi vol * S
-        vol_dir_pi = S_curr * aadc.idouble(pi_vol)
+        # C++ Pi::getVolOfAsset: sigma_m * asset for Black-type proxies, sigma_m for Bachelier
+        vol_dir_pi = aadc.idouble(pi_vol) if bachelier_pi else S_curr * aadc.idouble(pi_vol)
 
         gamma_ass = aadc.idouble(0.0)
         gamma_base = aadc.idouble(0.0)
@@ -539,7 +546,7 @@ def one_path_pricing(process, sim_times, z_vars, legendre_idxs, legendre_weights
     else:
         payoff = raw_payoff
 
-    return payoff, one_path_impact_out, one_path_quadr_out
+    return payoff, one_path_impact_out, one_path_quadr_out, base
 
 
 # =================== KERNEL RECORD + REPLAY ===================
@@ -627,7 +634,7 @@ def run_case(process_type, process_params, case, n_steps, n_paths, n_legendre=12
         z_vars.append(zs)
 
     pi_type = case.get("Pi", "BlackScholes")
-    payoff, impact, quadr = one_path_pricing(
+    payoff, impact, quadr, base = one_path_pricing(
         proc, sim_times, z_vars, legendre_idxs, legendre_weights,
         strike, maturity, rate, fixing_idxs, payoff_type,
         pi_type=pi_type, barrier=barrier, fixing_times=fixing_times
@@ -636,6 +643,7 @@ def run_case(process_type, process_params, case, n_steps, n_paths, n_legendre=12
     payoff_res = payoff.mark_as_output()
     impact_res = impact.mark_as_output()
     quadr_res = quadr.mark_as_output()
+    base_res = base.mark_as_output()
 
     funcs.stop_recording()
 
@@ -652,6 +660,7 @@ def run_case(process_type, process_params, case, n_steps, n_paths, n_legendre=12
         payoff_res: [S_arg],
         impact_res: [],
         quadr_res: [S_arg],
+        base_res: [S_arg],
     }
     workers = aadc.ThreadPool(1)
     results = aadc.evaluate(funcs, request, inputs, workers)
@@ -661,16 +670,18 @@ def run_case(process_type, process_params, case, n_steps, n_paths, n_legendre=12
     quadrs = results[0][quadr_res]
     delta_p = results[1][payoff_res][S_arg]
     delta_q = results[1][quadr_res][S_arg]
+    bases = results[0][base_res]
+    delta_b = results[1][base_res][S_arg]
 
     price_raw = np.mean(payoffs)
     se_raw = np.std(payoffs) / np.sqrt(n_paths)
-    # DMC: corrected price = payoff - quadrature (C++ formula)
-    corrected = payoffs - quadrs
-    price_dmc = np.mean(corrected)
-    se_dmc = np.std(corrected) / np.sqrt(n_paths)
+    # DMC (C++: result.quadr = mean_quadratures + base): price = pi(t0, X0) + E[quadrature]. The quadrature estimates
+    # E int xi dt, so E[payoff] = base + E[quadrature]; payoff - quadrature would estimate the control-variate price.
+    price_dmc = np.mean(bases) + np.mean(quadrs)
+    se_dmc = np.std(quadrs) / np.sqrt(n_paths)
     delta_payoff = np.mean(delta_p)
     delta_quadr = np.mean(delta_q)
-    delta_dmc = delta_payoff - delta_quadr
+    delta_dmc = np.mean(delta_b) + delta_quadr
 
     vr = se_raw / se_dmc if se_dmc > 1e-12 else float('inf')
 
@@ -685,9 +696,10 @@ def run_case(process_type, process_params, case, n_steps, n_paths, n_legendre=12
     print(f"  {payoff_type} K={strike} T={maturity}" +
           (f" fix={len(fixing_times)}" if fixing_times else ""))
     print(f"    Raw:       {price_raw:.4f} ± {se_raw:.4f}")
-    print(f"    DMC:       {price_dmc:.4f} ± {se_dmc:.4f}  (VR: {vr:.1f}×)")
+    print(f"    DMC:       {price_dmc:.4f} ± {se_dmc:.4f}  (VR = variance ratio: {vr * vr:.1f}×; std-error ratio {vr:.1f}×)")
     print(f"    Impact:    {np.mean(impacts):.4f}")
     print(f"    Delta:     AAD={delta_payoff:.4f}  bump={bump_delta:.4f}  diff={abs(delta_payoff-bump_delta):.1e}")
+    print(f"    Pi(t0):    {np.mean(bases):.4f}  (control variate)")
     print(f"    DMC delta: {delta_dmc:.4f}")
 
 
